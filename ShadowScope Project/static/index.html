@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Encrypted-Traffic Metadata Anomaly Lab</title>
+  <meta name="description" content="Network Metadata Anomaly Detection Dashboard for Live Zeek Connection Logs and Synthetic Lab Datasets">
+
+  <!-- Stylesheet -->
+  <link rel="stylesheet" href="/css/style.css?v=recent-captures-1">
+</head>
+<body>
+
+  <!-- Top Navbar -->
+  <header class="navbar">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="m9 12 2 2 4-4"/>
+        </svg>
+      </div>
+      <div>
+        <h1 class="brand-title">Encrypted Metadata Anomaly Lab</h1>
+      </div>
+      <span id="data-source-badge" class="source-pill source-live">LIVE · ZEEK SENSOR</span>
+    </div>
+
+    <div class="nav-actions">
+      <!-- Explicit Data Source Switcher -->
+      <div class="source-switcher" role="group" aria-label="Data Source Selector">
+        <button id="btn-mode-live" class="switcher-btn active" type="button">
+          Live (Zeek)
+        </button>
+        <button id="btn-mode-sample" class="switcher-btn" type="button">
+          Sample (Synthetic)
+        </button>
+      </div>
+
+      <!-- Sample-only actions (disabled/hidden in Live mode to keep data strictly separated) -->
+      <div id="sample-nav-actions" class="sample-actions hidden">
+        <button id="btn-stream-toggle" class="btn btn-secondary" type="button">
+          ⚡ Start Sample Stream
+        </button>
+        <button id="btn-generate" class="btn btn-primary" type="button">
+          🔄 Generate Sample Dataset
+        </button>
+      </div>
+      <button id="btn-generate-report" class="btn btn-secondary" type="button">
+        Generate Report
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Container -->
+  <main class="main-container">
+
+    <!-- Sensor Health & Data-Source Telemetry Strip -->
+    <section class="telemetry-banner" aria-label="Sensor Status">
+      <div class="telemetry-item">
+        <span class="telemetry-label">Active Data Source</span>
+        <span id="telemetry-source-text" class="telemetry-value mono">Live Network Metadata (Zeek)</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Sensor Status</span>
+        <span class="sensor-status-wrap">
+          <span id="sensor-dot" class="status-dot status-waiting"></span>
+          <span id="sensor-status-text" class="telemetry-value">Waiting for Zeek Sensor</span>
+        </span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Last Record Received</span>
+        <span id="last-record-time" class="telemetry-value mono">Never</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Sensor / Ingest Counters</span>
+        <span id="sensor-counters" class="telemetry-value mono">0 ingested · 0 duplicates · Metadata-only</span>
+      </div>
+    </section>
+
+    <!-- Empty Live State Notice (shown when Live mode has 0 records) -->
+    <section id="live-empty-banner" class="notice-banner hidden">
+      <div>
+        <strong>No external Live connections observed yet.</strong>
+        <span class="notice-sub">
+          No website-level connection has been observed yet. Local, link-local, and multicast network-control traffic is not a website visit and is excluded from this Live view.
+          For an invigilator demonstration, use Live only when the sensor can observe real external connections; otherwise select Sample (Synthetic) and identify it as illustrative data.
+          Hostnames and encryption details appear only when Zeek observes relevant DNS/TLS metadata. Packet payloads and decrypted content are never collected.
+        </span>
+      </div>
+      <button id="btn-switch-sample-inline" class="btn btn-secondary" type="button">
+        View Sample Dataset
+      </button>
+    </section>
+
+    <section id="live-visibility-banner" class="notice-banner hidden" role="status">
+      <div>
+        <strong>The sensor is receiving traffic, but none of it has an external endpoint.</strong>
+        <span class="notice-sub">
+          The received records are local/private or network-control traffic, not observed website connections. They are hidden in the default Live view. WSL may see connections to this dashboard without seeing external Windows browser traffic.
+          Run Zeek on an authorized device or network interface that can observe your external traffic, then forward its metadata here.
+        </span>
+      </div>
+    </section>
+
+    <section id="live-local-warning" class="notice-banner hidden" role="status">
+      <div>
+        <strong>Showing all observed records, including local/private and network-control traffic.</strong>
+        <span class="notice-sub">These can include device, router, or dashboard connections and are not necessarily website visits.</span>
+      </div>
+    </section>
+
+    <!-- Top Key Metrics Cards -->
+    <section class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-title">Analyzed Connections</div>
+        <div id="stat-total-flows" class="stat-value" style="color:var(--primary-cyan);">--</div>
+        <div id="stat-total-subtext" class="stat-subtext">Live Zeek Connection Metadata</div>
+      </div>
+      <div class="stat-card critical">
+        <div class="stat-title">Needs Review</div>
+        <div id="stat-anomaly-count" class="stat-value" style="color:var(--status-critical);">--</div>
+        <div class="stat-subtext">Rule &amp; Baseline Alerts (Not Confirmed Attacks)</div>
+      </div>
+      <div class="stat-card high">
+        <div class="stat-title">High / Critical Priority</div>
+        <div id="stat-critical-count" class="stat-value" style="color:var(--status-high);">--</div>
+        <div class="stat-subtext">Elevated Anomaly Score (&ge; 0.65)</div>
+      </div>
+      <div class="stat-card good">
+        <div class="stat-title">Traffic Volume</div>
+        <div id="stat-bytes-mb" class="stat-value" style="color:var(--status-low);">-- MB</div>
+        <div class="stat-subtext">Metadata Byte Counters Only</div>
+      </div>
+    </section>
+
+    <!-- Controls Panel -->
+    <section class="control-panel">
+      <!-- Live Mode Controls -->
+      <div id="live-controls" class="control-row">
+        <div id="phone-control-key-manager" class="control-group hidden">
+          <label class="form-label" for="generated-phone-control-key">Phone control key:</label>
+          <button id="btn-generate-phone-control-key" class="btn btn-secondary" type="button">Generate New Key</button>
+          <input id="generated-phone-control-key" class="form-input hidden" type="text" readonly autocomplete="off" aria-label="Generated phone control key">
+          <button id="btn-copy-phone-control-key" class="btn btn-secondary hidden" type="button">Copy Key</button>
+          <button id="btn-show-phone-control-qr" class="btn btn-secondary hidden" type="button">Show Link QR</button>
+          <button id="btn-show-phone-control-key-qr" class="btn btn-secondary hidden" type="button">Show Simple Key QR</button>
+          <span id="phone-control-key-message" class="telemetry-value" role="status" aria-live="polite">
+            Generate a new one-time-to-share key when you want to use the phone controls.
+          </span>
+          <div id="phone-control-qr-panel" class="phone-control-qr-panel hidden">
+            <img id="phone-control-qr" alt="QR code that opens this dashboard on the phone and unlocks controls">
+            <span id="phone-control-qr-url" class="telemetry-value"></span>
+          </div>
+        </div>
+        <div id="remote-control-access" class="control-group hidden">
+          <label class="form-label" for="remote-control-key">Phone control key:</label>
+          <input id="remote-control-key" class="form-input" type="password" autocomplete="current-password" placeholder="Enter key from host computer">
+          <div class="remote-control-key-actions">
+            <input id="phone-control-qr-file" class="visually-hidden-input" type="file" accept="image/*" capture="environment" aria-hidden="true" tabindex="-1">
+            <button id="btn-scan-control-key-qr" class="btn btn-secondary" type="button">Scan QR</button>
+            <button id="btn-unlock-remote-controls" class="btn btn-secondary" type="button">Unlock Controls</button>
+          </div>
+          <span id="phone-control-qr-scan-status" class="telemetry-value" role="status" aria-live="polite">
+            Center the host QR in the camera and move close enough for it to fill most of the frame. The image is decoded on this device and is not uploaded.
+          </span>
+          <span class="telemetry-value">Only share this key on your trusted Wi-Fi. Controls affect the sensor running on the host computer.</span>
+        </div>
+        <div class="control-group">
+          <label class="form-label" for="live-poll-toggle">Live Polling:</label>
+          <select id="live-poll-toggle" class="form-select">
+            <option value="1000" selected>Auto-refresh every 1s</option>
+            <option value="3000">Auto-refresh every 3s</option>
+            <option value="10000">Auto-refresh every 10s</option>
+            <option value="0">Paused</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label class="form-label" for="zeek-interface">Sensor Interface:</label>
+          <input id="zeek-interface" class="form-input" type="text" value="eth0" maxlength="15" aria-describedby="sensor-control-message">
+        </div>
+        <button id="btn-toggle-live-scope" class="btn btn-secondary hidden" type="button" aria-pressed="false">
+          Show Local/Private
+        </button>
+        <button id="btn-sensor-start" class="btn btn-primary" type="button" title="Start the local WSL Zeek sensor and metadata forwarder">
+          Start Built-in Sensor
+        </button>
+        <button id="btn-sensor-stop" class="btn btn-danger hidden" type="button" title="Stop the sensor started by this dashboard">
+          Stop Sensor
+        </button>
+        <button id="btn-scan-live-now" class="btn btn-primary" type="button" title="Start a two-minute Live Zeek capture; it stops automatically.">
+          Scan Live Now
+        </button>
+        <button id="btn-refresh-now" class="btn btn-primary" type="button" title="Refresh the Live feed from records already received by Zeek; this does not start or stop capture.">
+          Refresh Live Feed
+        </button>
+        <button id="btn-reset-live" class="btn btn-danger" type="button" title="Clear the current live feed and report totals. This does not stop Zeek, remove saved recent captures, or delete downloaded reports.">
+          Reset Live Report
+        </button>
+        <span id="sensor-control-message" class="telemetry-value" role="status" aria-live="polite">
+          Built-in sensor: checking availability…
+        </span>
+        <span id="live-feed-message" class="telemetry-value" role="status" aria-live="polite">
+          Scan Live Now captures for two minutes; Refresh Live Feed only reloads received records.
+        </span>
+      </div>
+
+      <!-- Sample Mode Controls (isolated from live Zeek stream) -->
+      <div id="sample-controls" class="control-row hidden">
+        <div class="control-group">
+          <label class="form-label" for="num-flows-input">Sample Flow Count:</label>
+          <input type="number" id="num-flows-input" class="form-input" value="80" min="10" max="500" style="width:90px;">
+        </div>
+        <div class="control-group">
+          <label class="form-label" for="anomaly-ratio-input">Sample Anomaly Ratio:</label>
+          <select id="anomaly-ratio-input" class="form-select">
+            <option value="0.10">10% Anomalies</option>
+            <option value="0.25" selected>25% Anomalies</option>
+            <option value="0.40">40% Anomalies</option>
+            <option value="0.60">60% Attack Heavy</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Shared Table Filters -->
+      <div class="control-row">
+        <div class="control-group">
+          <label class="form-label" for="filter-review">Review Filter:</label>
+          <select id="filter-review" class="form-select">
+            <option value="ALL" selected>All Connections</option>
+            <option value="NEEDS_REVIEW">Needs Review Only</option>
+            <option value="NORMAL">Baseline Normal Only</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label class="form-label" for="filter-risk">Risk Filter:</label>
+          <select id="filter-risk" class="form-select">
+            <option value="ALL" selected>All Risk Levels</option>
+            <option value="CRITICAL">CRITICAL Only</option>
+            <option value="HIGH">HIGH Only</option>
+            <option value="MEDIUM">MEDIUM Only</option>
+            <option value="LOW">LOW Only</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <section id="recent-activity" class="activity-card" aria-labelledby="recent-activity-title">
+      <div class="activity-header">
+        <div>
+          <h2 id="recent-activity-title">Recent Activity</h2>
+          <p>Previous built-in Zeek captures are saved on this computer. Select one to download its metadata report. Keeps the latest 25 captures and 5,000 records per capture.</p>
+        </div>
+        <button id="btn-refresh-capture-history" class="btn btn-secondary" type="button">Refresh</button>
+      </div>
+      <div id="recent-capture-list" class="recent-capture-list" aria-live="polite">
+        <span class="telemetry-value">Loading recent captures…</span>
+      </div>
+    </section>
+
+    <!-- Charts Section -->
+    <section class="charts-grid">
+      <!-- Scatter Plot: Anomaly Score Distribution -->
+      <div class="chart-card">
+        <div class="card-header">
+          <h3 class="card-title">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--primary-cyan)" stroke-width="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+            Connection Duration &amp; Anomaly Scores
+          </h3>
+          <span id="chart-model-label" style="font-size:0.75rem; color:var(--text-muted);">Explainable Rules &amp; Baseline</span>
+        </div>
+        <div class="chart-container">
+          <canvas id="chart-score"></canvas>
+        </div>
+      </div>
+
+      <!-- Doughnut Chart: Flagged Rule Breakdown -->
+      <div class="chart-card">
+        <div class="card-header">
+          <h3 class="card-title">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--status-critical)" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 4.24 4.24"/><path d="m14.83 9.17 4.24-4.24"/></svg>
+            Flagged Rule Breakdown
+          </h3>
+        </div>
+        <div class="chart-container">
+          <canvas id="chart-attack"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Console Activity Log -->
+    <section class="terminal-card">
+      <div class="terminal-header">
+        <div class="terminal-dots">
+          <span class="dot dot-red"></span>
+          <span class="dot dot-yellow"></span>
+          <span class="dot dot-green"></span>
+        </div>
+        <div class="terminal-title">metadata-anomaly-monitor ~ captured connection events &amp; rule audit log (metadata only)</div>
+        <div style="width:40px;"></div>
+      </div>
+      <div id="terminal-body" class="terminal-body">
+        <div class="terminal-line info">[SYSTEM INITIALIZED] Encrypted-Traffic Metadata Anomaly Lab ready.</div>
+        <div class="terminal-line info">[PRIVACY GUARDRAIL] Zeek connection metadata only — packet payloads and decrypted contents are never captured or stored.</div>
+      </div>
+    </section>
+
+    <!-- Flow Metadata Inspection Table -->
+    <section class="table-card">
+      <div class="card-header">
+        <h3 class="card-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--primary-blue)" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          Connection Metadata Inspection Table
+        </h3>
+        <span style="font-size:0.75rem; color:var(--text-muted);">Site names are best-effort; encrypted page activity is not visible</span>
+      </div>
+      <div class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th>TIMESTAMP</th>
+              <th>FLOW / UID</th>
+              <th>SOURCE &rarr; DESTINATION</th>
+              <th>SITE / ENCRYPTION</th>
+              <th>NETWORK SCOPE</th>
+              <th>PROTOCOL</th>
+              <th>DURATION</th>
+              <th>BYTES (TX / RX)</th>
+              <th>SCORE</th>
+              <th>REVIEW STATUS</th>
+              <th>WHY FLAGGED / FLAGS</th>
+            </tr>
+          </thead>
+          <tbody id="flow-table-body">
+            <!-- Dynamic rows populated via app.js -->
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Flow Details Modal -->
+  <div id="modal-overlay" class="modal-overlay">
+    <div class="modal-content">
+      <div id="modal-details"></div>
+      <div style="margin-top:1.5rem; text-align:right;">
+        <button id="modal-close" class="btn btn-secondary" type="button">Close Inspector</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/vendor/qr-scanner.umd.min.js?v=1.4.2"></script>
+  <script src="/js/app.js?v=recent-captures-1"></script>
+</body>
+</html>
