@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from core.telemetry_store import get_configured_ingest_secret
 
@@ -55,6 +56,31 @@ class ZeekSensorController:
         if not match:
             raise RuntimeError("The project path cannot be mapped into WSL.")
         return f"/mnt/{match.group(1).lower()}/{match.group(2).replace(chr(92), '/')}"
+
+    @staticmethod
+    def _validated_backend_url(backend_url: str) -> str:
+        if not isinstance(backend_url, str):
+            raise ValueError("Backend URL must be HTTPS, or HTTP on localhost.")
+        try:
+            parsed_url = urlsplit(backend_url)
+            parsed_url.port
+        except ValueError as exc:
+            raise ValueError("Backend URL must be HTTPS, or HTTP on localhost.") from exc
+        if (
+            parsed_url.scheme not in {"https", "http"}
+            or not parsed_url.hostname
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+            or parsed_url.path not in {"", "/"}
+            or parsed_url.query
+            or parsed_url.fragment
+            or (
+                parsed_url.scheme != "https"
+                and parsed_url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            )
+        ):
+            raise ValueError("Backend URL must be HTTPS, or HTTP on localhost.")
+        return backend_url.rstrip("/")
 
     @staticmethod
     def _default_gateway(route_output: str) -> str:
@@ -169,9 +195,10 @@ class ZeekSensorController:
     def start(
         self,
         interface: str,
-        backend_port: int,
+        backend_port: Optional[int] = None,
         sensor_id: str = "wsl-zeek",
         auto_stop_seconds: Optional[int] = None,
+        backend_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         if os.name != "nt":
             raise RuntimeError("In-app WSL sensor control requires the Flask backend to run on Windows.")
@@ -189,6 +216,18 @@ class ZeekSensorController:
             or not 1 <= auto_stop_seconds <= 120
         ):
             raise ValueError("Timed scans must stop automatically within 120 seconds.")
+        if backend_url:
+            endpoint = self._validated_backend_url(backend_url)
+        else:
+            try:
+                local_backend_port = int(backend_port)
+            except (TypeError, ValueError):
+                local_backend_port = 0
+            if (
+                isinstance(backend_port, bool)
+                or not 1 <= local_backend_port <= 65535
+            ):
+                raise ValueError("A valid backend port or HTTPS backend URL is required.")
 
         with self._lock:
             zeek_running = self._process_running(self._zeek_process)
@@ -270,7 +309,8 @@ class ZeekSensorController:
 
             forwarder_script = shlex.quote(project_path)
             token_line = get_configured_ingest_secret()
-            endpoint = f"http://{gateway}:{int(backend_port)}"
+            if not backend_url:
+                endpoint = f"http://{gateway}:{local_backend_port}"
             forwarder_command = (
                 "mkdir -p \"$HOME/zeek-logs\"; "
                 "pidfile=\"$HOME/zeek-logs/.metadata-lab-forwarder.pid\"; "

@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ import qrcode
 from qrcode.image.svg import SvgPathImage
 from core.capture_history import CaptureHistory
 from core.rules_detector import DetectorRuleConfig, ExplainableAnomalyDetector
+from core.sensor_agent_relay import SensorAgentRelay, SensorAgentUnavailable
 from core.telemetry_store import TelemetryStore, verify_ingest_request
 from core.zeek_sensor_controller import ZeekSensorController
 from core.zeek_ingestor import (
@@ -45,6 +47,54 @@ def sample_record(**overrides):
     }
     record.update(overrides)
     return record
+
+
+class SensorAgentRelayTests(unittest.TestCase):
+    def test_commands_require_online_agent_and_are_reported_once(self):
+        relay = SensorAgentRelay()
+        with self.assertRaises(SensorAgentUnavailable):
+            relay.queue_command("start", "eth0", "laptop")
+
+        relay.agent_poll({"supported": True, "auth_configured": True})
+        command = relay.queue_command("start", "eth0", "laptop")
+        delivered, clients = relay.agent_poll({"supported": True, "auth_configured": True})
+        self.assertEqual(delivered, command)
+        self.assertEqual(clients, [])
+        self.assertIsNone(relay.agent_poll({"supported": True})[0])
+
+        completed = relay.complete_command(
+            command["id"],
+            {
+                "supported": True,
+                "auth_configured": True,
+                "running": True,
+                "healthy": True,
+                "interface": "eth0",
+                "sensor_id": "laptop",
+            },
+        )
+        self.assertEqual(completed, command)
+        self.assertTrue(relay.status()["running"])
+        self.assertFalse(relay.status()["command_pending"])
+
+    def test_commands_validate_action_interface_and_sensor_id(self):
+        relay = SensorAgentRelay()
+        relay.agent_poll({"supported": True})
+        with self.assertRaisesRegex(ValueError, "Action"):
+            relay.queue_command("shell", "eth0", "laptop")
+        with self.assertRaisesRegex(ValueError, "interface"):
+            relay.queue_command("start", "eth0;id", "laptop")
+        with self.assertRaisesRegex(ValueError, "Sensor ID"):
+            relay.queue_command("start", "eth0", "bad/id")
+
+    def test_dashboard_presence_is_relayed_to_the_agent(self):
+        relay = SensorAgentRelay()
+        relay.dashboard_heartbeat("dashboard-1")
+        _, clients = relay.agent_poll({"supported": True})
+        self.assertEqual(clients, ["dashboard-1"])
+        relay.dashboard_heartbeat("dashboard-1", closed=True)
+        _, clients = relay.agent_poll({"supported": True})
+        self.assertEqual(clients, [])
 
 
 class ZeekRecordParsingTests(unittest.TestCase):
@@ -523,14 +573,13 @@ class LiveIngestionTests(unittest.TestCase):
                 headers={**remote_headers, "X-Dashboard-Control-Token": "incorrect"},
                 environ_base={"REMOTE_ADDR": "192.168.29.20"},
             )
-            with patch("server.app.SENSOR_CONTROLLER") as controller:
-                controller.status.return_value = {"supported": True, "running": False}
-                controller.start.return_value = {
+            with patch("server.app.SENSOR_AGENT_RELAY") as relay:
+                relay.status.return_value = {
                     "supported": True,
-                    "running": True,
-                    "interface": "eth0",
-                    "sensor_id": "wsl-zeek",
+                    "running": False,
+                    "agent_connected": True,
                 }
+                relay.queue_command.return_value = {"id": "a" * 32}
                 authorized = client.get(
                     "/api/sensor/controller",
                     headers={**remote_headers, "X-Dashboard-Control-Token": "strong-test-key"},
@@ -548,7 +597,7 @@ class LiveIngestionTests(unittest.TestCase):
                     headers={**remote_headers, "X-Dashboard-Control-Token": "strong-test-key"},
                     environ_base={"REMOTE_ADDR": "192.168.29.20"},
                 )
-                controller.dashboard_heartbeat.assert_called_once_with(
+                relay.dashboard_heartbeat.assert_called_once_with(
                     "phone-dashboard",
                     closed=False,
                 )
@@ -556,8 +605,8 @@ class LiveIngestionTests(unittest.TestCase):
         self.assertEqual(without_key.status_code, 401)
         self.assertEqual(wrong_key.status_code, 401)
         self.assertEqual(authorized.status_code, 200)
-        self.assertEqual(started.status_code, 200)
-        controller.start.assert_called_once()
+        self.assertEqual(started.status_code, 202)
+        relay.queue_command.assert_called_once()
         self.assertEqual(heartbeat.status_code, 200)
 
     def test_remote_control_rejects_cross_origin_even_with_key(self):
@@ -575,6 +624,79 @@ class LiveIngestionTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 403)
+
+    def test_remote_sensor_agent_polls_commands_and_reports_completion(self):
+        client = flask_app.test_client()
+        relay = SensorAgentRelay()
+        dashboard_headers = {
+            "Host": "dashboard.example",
+            "Origin": "https://dashboard.example",
+            "X-Forwarded-Proto": "https",
+            "X-Dashboard-Control-Token": "strong-test-key",
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "DASHBOARD_CONTROL_TOKEN": "strong-test-key",
+                    "ZEEK_INGEST_TOKEN": "ingest-test-key",
+                },
+            ),
+            patch("server.app.SENSOR_AGENT_RELAY", relay),
+            patch("server.app.CAPTURE_HISTORY") as history,
+        ):
+            unauthorized = client.post(
+                "/api/sensor/agent/poll",
+                json={"status": {"supported": True}},
+                headers={"Authorization": "Bearer wrong-key"},
+            )
+            agent_headers = {"Authorization": "Bearer strong-test-key"}
+            initial_poll = client.post(
+                "/api/sensor/agent/poll",
+                json={"status": {"supported": True, "auth_configured": True}},
+                headers=agent_headers,
+            )
+            queued = client.post(
+                "/api/sensor/control",
+                json={"action": "start", "interface": "eth0"},
+                headers=dashboard_headers,
+                environ_base={"REMOTE_ADDR": "192.0.2.20"},
+            )
+            command_poll = client.post(
+                "/api/sensor/agent/poll",
+                json={"status": {"supported": True, "auth_configured": True}},
+                headers=agent_headers,
+            )
+            command = command_poll.get_json()["command"]
+            result = client.post(
+                "/api/sensor/agent/result",
+                json={
+                    "command_id": command["id"],
+                    "success": True,
+                    "sensor_controller": {
+                        "supported": True,
+                        "auth_configured": True,
+                        "running": True,
+                        "healthy": True,
+                        "interface": "eth0",
+                        "sensor_id": "wsl-zeek",
+                    },
+                },
+                headers=agent_headers,
+                environ_base={"REMOTE_ADDR": "192.0.2.20"},
+            )
+
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(initial_poll.status_code, 200)
+        self.assertEqual(queued.status_code, 202)
+        self.assertTrue(queued.get_json()["queued"])
+        self.assertEqual(command["action"], "start")
+        self.assertEqual(result.status_code, 200)
+        history.start_capture.assert_called_once_with(
+            action="start",
+            interface="eth0",
+            sensor_id="wsl-zeek",
+        )
 
     def test_phone_control_key_is_generated_locally_and_each_generation_replaces_it(self):
         client = flask_app.test_client()
@@ -838,6 +960,48 @@ class LiveIngestionTests(unittest.TestCase):
         ), patch.object(controller, "_wsl_executable", return_value="wsl.exe"):
             with self.assertRaisesRegex(ValueError, "interface name"):
                 controller.start("eth0;id", 5000)
+
+    def test_sensor_controller_accepts_only_secure_remote_backend_urls(self):
+        self.assertEqual(
+            ZeekSensorController._validated_backend_url("https://collector.example/"),
+            "https://collector.example",
+        )
+        self.assertEqual(
+            ZeekSensorController._validated_backend_url("http://127.0.0.1:5000"),
+            "http://127.0.0.1:5000",
+        )
+        for endpoint in (
+            "http://collector.example",
+            "https://user:password@collector.example",
+            "https://collector.example/path",
+            "https://collector.example:99999",
+        ):
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaisesRegex(ValueError, "Backend URL"):
+                    ZeekSensorController._validated_backend_url(endpoint)
+
+    def test_sensor_controller_forwards_to_the_configured_https_backend(self):
+        controller = ZeekSensorController()
+        zeek_process = Mock()
+        zeek_process.poll.return_value = None
+        forwarder_process = Mock()
+        forwarder_process.poll.return_value = None
+        route = "default via 172.29.224.1 dev eth0 proto kernel onlink\n"
+        probe = subprocess.CompletedProcess(args=[], returncode=0, stdout=route, stderr="")
+
+        with (
+            patch("core.zeek_sensor_controller.os.name", "nt"),
+            patch.object(controller, "_wsl_executable", return_value="wsl.exe"),
+            patch("core.zeek_sensor_controller.get_configured_ingest_secret", return_value="ingest-token"),
+            patch.object(controller, "_run_wsl", return_value=probe),
+            patch("core.zeek_sensor_controller.subprocess.Popen", side_effect=[zeek_process, forwarder_process]) as popen,
+            patch("core.zeek_sensor_controller.time.sleep"),
+        ):
+            controller.start("eth0", sensor_id="laptop", backend_url="https://collector.example")
+            forwarder_command = popen.call_args_list[1].args[0][-1]
+            controller.stop()
+
+        self.assertIn("--endpoint https://collector.example", forwarder_command)
 
     def test_sensor_controller_extracts_gateway_from_default_route(self):
         routes = (

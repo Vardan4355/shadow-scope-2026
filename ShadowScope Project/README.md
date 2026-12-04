@@ -31,6 +31,17 @@ This repository includes `render.yaml`, `Procfile`, and a Gunicorn dependency fo
 
 Use a persistent disk or external database for `CAPTURE_HISTORY_PATH` if the host's filesystem is ephemeral. Render's [`render.yaml`](render.yaml) mounts a 1 GB disk at `/var/data`. Do not use serverless platforms or ordinary ephemeral workers for live telemetry, because in-memory flow and sensor state is lost when an instance restarts or scales.
 
+### Control a laptop sensor from the public dashboard
+
+A hosted dashboard cannot capture traffic from a visitor's laptop by itself. To use the public Render URL to start or stop Zeek on a Windows laptop, run the laptop companion agent while that laptop is online:
+
+1. In Render, configure `ZEEK_INGEST_TOKEN` and `DASHBOARD_CONTROL_TOKEN` under **Environment**. Keep both private. The Blueprint generates values for these variables; you may also set your own strong values.
+2. Install WSL, Ubuntu, and Zeek on the laptop, and install this project's Python requirements. The built-in sensor expects Zeek at `/opt/zeek/bin/zeek` inside WSL.
+3. On the laptop, run [`Start_Laptop_Sensor_Agent.ps1`](Start_Laptop_Sensor_Agent.ps1). Enter the public HTTPS dashboard URL, then enter the two matching Render secrets when prompted. Keep the PowerShell window open; the agent only accepts the fixed sensor start, timed scan, and stop commands.
+4. Open the public dashboard, enter the Render `DASHBOARD_CONTROL_TOKEN`, and unlock controls. Click **Start Built-in Sensor** or **Scan Live Now**. The laptop agent starts Zeek and forwards metadata over HTTPS to Render.
+
+The agent must be running before a hosted control request can be sent. Closing the dashboard stops a continuous sensor after a short grace period; timed scans stop after two minutes. Render cannot start laptop software when the agent is not running. WSL may not see Windows applications' external traffic; use a sensor interface that is authorized and can actually observe the traffic you intend to monitor.
+
 ---
 
 ## 🚀 Quick Start (Live Zeek Sensor + Dashboard)
@@ -151,6 +162,7 @@ Tests cover:
 - Input validation (invalid IPs, ports, negative values, malformed JSON)
 - Duplicate suppression (`uid` and deterministic fallback keys)
 - Persistent Recent Activity for built-in captures and historical HTML report data
+- Authenticated laptop-agent command relay, queued start/stop operations, and HTTPS forwarding
 - Explainable anomaly rules & rolling baseline (`Needs Review` labels, configurable thresholds)
 - Ingestion authentication (`ZEEK_INGEST_TOKEN` fail-closed / 401 / 200), sensor status transitions, and live vs. sample store isolation
 
@@ -189,6 +201,7 @@ Encrypted-Traffic Metadata Anomaly Lab/
 │   ├── zeek_ingestor.py     # Zeek conn.log JSON validator, normalizer & payload stripper
 │   ├── rules_detector.py    # Configurable explainable rule & rolling-baseline detector
 │   ├── telemetry_store.py   # Live/Sample separated store, dedup, auth & sensor health
+│   ├── sensor_agent_relay.py # Authenticated hosted-to-laptop sensor command relay
 │   ├── capture_history.py   # Bounded persistent metadata history for built-in captures
 │   ├── zeek_sensor_controller.py # Local Windows/WSL sensor lifecycle controller
 │   ├── anomaly_detector.py  # Sample ML (IsolationForest/OneClassSVM) + heuristic engine
@@ -199,7 +212,9 @@ Encrypted-Traffic Metadata Anomaly Lab/
 ├── server/
 │   └── app.py               # Flask REST API (/api/ingest/zeek, /api/sensor/status, etc.)
 ├── scripts/
-│   └── zeek_forwarder.py    # Stdlib Zeek JSON conn.log tailer & authenticated forwarder
+│   ├── zeek_forwarder.py    # Stdlib Zeek JSON conn.log tailer & authenticated forwarder
+│   └── local_sensor_agent.py # Laptop agent for hosted sensor start/stop commands
+├── Start_Laptop_Sensor_Agent.ps1 # Starts the companion agent from Windows
 ├── static/
 │   ├── index.html           # Live/Sample dashboard UI
 │   ├── css/style.css        # Cybersecurity dark mode design system

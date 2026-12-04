@@ -154,8 +154,8 @@
           </div>
         </div>
         <div id="remote-control-access" class="control-group hidden">
-          <label class="form-label" for="remote-control-key">Phone control key:</label>
-          <input id="remote-control-key" class="form-input" type="password" autocomplete="current-password" placeholder="Enter key from host computer">
+          <label class="form-label" for="remote-control-key">Dashboard control key:</label>
+          <input id="remote-control-key" class="form-input" type="password" autocomplete="current-password" placeholder="Enter Render DASHBOARD_CONTROL_TOKEN">
           <div class="remote-control-key-actions">
             <input id="phone-control-qr-file" class="visually-hidden-input" type="file" accept="image/*" capture="environment" aria-hidden="true" tabindex="-1">
             <button id="btn-scan-control-key-qr" class="btn btn-secondary" type="button">Scan QR</button>
@@ -164,7 +164,7 @@
           <span id="phone-control-qr-scan-status" class="telemetry-value" role="status" aria-live="polite">
             Center the host QR in the camera and move close enough for it to fill most of the frame. The image is decoded on this device and is not uploaded.
           </span>
-          <span class="telemetry-value">Only share this key on your trusted Wi-Fi. Controls affect the sensor running on the host computer.</span>
+          <span class="telemetry-value">This key authorizes sensor controls. Keep the laptop sensor agent running while you use Start or Stop.</span>
         </div>
         <div class="control-group">
           <label class="form-label" for="live-poll-toggle">Live Polling:</label>

@@ -373,8 +373,15 @@ async function scanLiveDataNow(button) {
       const started = await controlBuiltInSensor("scan");
       if (!started) return;
       document.getElementById("live-feed-message").innerText =
-        "Two-minute Live scan started. It will stop automatically; use Stop Sensor to end it early.";
-      logTerminal("Two-minute Live scan started; it will stop automatically.", "info");
+        started === "queued"
+          ? "Two-minute scan request sent to the laptop agent. Keep this dashboard open while it starts."
+          : "Two-minute Live scan started. It will stop automatically; use Stop Sensor to end it early.";
+      logTerminal(
+        started === "queued"
+          ? "Two-minute scan request queued for the laptop agent."
+          : "Two-minute Live scan started; it will stop automatically.",
+        "info"
+      );
     } finally {
       button.disabled = false;
       button.innerText = "Scan Live Now";
@@ -464,7 +471,8 @@ async function unlockRemoteControls() {
   const input = document.getElementById("remote-control-key");
   dashboardControlToken = pairingKey || input.value.trim();
   if (!dashboardControlToken) {
-    document.getElementById("sensor-control-message").innerText = "Enter the dashboard control key shown on the host computer.";
+    document.getElementById("sensor-control-message").innerText =
+      "Enter the DASHBOARD_CONTROL_TOKEN configured in the hosted backend.";
     return;
   }
   await fetchSensorControllerStatus();
@@ -668,11 +676,13 @@ function updateSensorControllerUI(state) {
   const supported = Boolean(state.supported);
   const authConfigured = Boolean(state.auth_configured);
   const running = Boolean(state.running);
+  const commandPending = Boolean(state.command_pending);
+  const agentOffline = isRemoteDashboard && state.agent_connected === false;
   const controlEnabled = !isRemoteDashboard || remoteControlAuthorized;
   const timedScanRunning = state.auto_stop_remaining_seconds != null;
-  startButton.disabled = !controlEnabled || !supported || !authConfigured || running;
-  scanButton.disabled = !controlEnabled || !supported || !authConfigured || timedScanRunning;
-  stopButton.disabled = !controlEnabled || !running;
+  startButton.disabled = !controlEnabled || !supported || !authConfigured || running || commandPending;
+  scanButton.disabled = !controlEnabled || !supported || !authConfigured || timedScanRunning || commandPending;
+  stopButton.disabled = !controlEnabled || !running || commandPending;
   scanButton.innerText = timedScanRunning ? "Scan Running" : "Scan Live Now";
   stopButton.classList.toggle("hidden", !running);
   message.innerText = running
@@ -682,7 +692,11 @@ function updateSensorControllerUI(state) {
         : `Built-in sensor running on ${state.interface} (${state.sensor_id}). It stops automatically when all dashboard tabs close.`
       : "Built-in sensor is partially running; stop it before retrying."
     : state.message
-      ? `Built-in sensor: ${state.message}`
+      ? agentOffline
+        ? state.message
+        : `Built-in sensor: ${state.message}`
+      : agentOffline
+        ? "Start the laptop sensor agent on your computer, then keep it running while using this dashboard."
       : !authConfigured
         ? "Set ZEEK_INGEST_TOKEN in the backend environment, then restart the backend."
       : supported
@@ -713,6 +727,13 @@ async function controlBuiltInSensor(action) {
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.message || `HTTP ${response.status}`);
+    if (data.queued) {
+      updateSensorControllerUI(data.sensor_controller);
+      message.innerText = `${data.message} Keep this dashboard open until the laptop confirms it.`;
+      await refreshCaptureHistory();
+      logTerminal(`Built-in sensor ${action} request queued for the laptop agent.`, "info");
+      return "queued";
+    }
     updateSensorControllerUI(data.sensor_controller);
     if (action !== "stop") await refreshCurrentView();
     await refreshCaptureHistory();
@@ -724,16 +745,15 @@ async function controlBuiltInSensor(action) {
           : `Built-in Zeek sensor started on ${data.sensor_controller.interface}.`,
       "info"
     );
-    return true;
+    return "started";
   } catch (err) {
     message.innerText = action === "scan"
       ? `Could not start timed Live scan: ${err.message}`
       : `Could not ${action} built-in sensor: ${err.message}`;
     startButton.disabled = false;
+    stopButton.disabled = false;
     logTerminal(`Built-in sensor ${action} failed: ${err.message}`, "error");
     return false;
-  } finally {
-    stopButton.disabled = false;
   }
 }
 

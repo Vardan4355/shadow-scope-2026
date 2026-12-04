@@ -23,20 +23,24 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from flask import Flask, jsonify, request, send_from_directory
 import qrcode
 from qrcode.image.svg import SvgPathImage
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 # Ensure parent directory is in python path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from core.capture_history import CaptureHistory
 from core.ja3_database import lookup_ja3
+from core.sensor_agent_relay import SensorAgentRelay, SensorAgentUnavailable
 from core.telemetry_store import TelemetryStore, verify_ingest_request
 from core.zeek_sensor_controller import ZeekSensorController
 
 MAX_INGEST_BYTES = int(os.environ.get("MAX_INGEST_BYTES", str(2 * 1024 * 1024)))
 
 app = Flask(__name__, static_folder="../static", static_url_path="")
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
 STORE = TelemetryStore()
 SENSOR_CONTROLLER = ZeekSensorController()
+SENSOR_AGENT_RELAY = SensorAgentRelay()
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CAPTURE_HISTORY = CaptureHistory(
     os.environ.get(
@@ -157,6 +161,26 @@ def _sensor_control_authorization_error():
     return None
 
 
+def _sensor_agent_authorization_error():
+    configured_token = os.environ.get("DASHBOARD_CONTROL_TOKEN", "").strip()
+    if not configured_token:
+        return "Remote controls are disabled. Configure DASHBOARD_CONTROL_TOKEN and restart the backend.", 503
+
+    authorization = request.headers.get("Authorization", "")
+    provided_token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+    if not provided_token or not hmac.compare_digest(provided_token, configured_token):
+        return "A valid sensor-agent token is required.", 401
+    return None
+
+
+def _current_sensor_controller_status():
+    if _is_loopback_dashboard_request():
+        return SENSOR_CONTROLLER.status()
+    state = SENSOR_AGENT_RELAY.status()
+    state["auth_configured"] = bool(os.environ.get("ZEEK_INGEST_TOKEN", "").strip())
+    return state
+
+
 def _is_loopback_dashboard_request() -> bool:
     try:
         return ipaddress.ip_address(request.remote_addr or "").is_loopback
@@ -251,9 +275,68 @@ def api_sensor_controller_status():
     if error:
         message, status = error
         return jsonify({"status": "error", "message": message}), status
-    state = SENSOR_CONTROLLER.status()
+    state = _current_sensor_controller_status()
     CAPTURE_HISTORY.sync_sensor_state(bool(state.get("running")))
     return jsonify(state)
+
+
+@app.route("/api/sensor/agent/poll", methods=["POST"])
+def api_sensor_agent_poll():
+    error = _sensor_agent_authorization_error()
+    if error:
+        message, status = error
+        return jsonify({"status": "error", "message": message}), status
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("status"), dict):
+        return jsonify({"status": "error", "message": "Agent status must be a JSON object."}), 400
+
+    try:
+        command, dashboard_clients = SENSOR_AGENT_RELAY.agent_poll(data["status"])
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    return jsonify({
+        "status": "success",
+        "command": command,
+        "dashboard_clients": dashboard_clients,
+    }), 200
+
+
+@app.route("/api/sensor/agent/result", methods=["POST"])
+def api_sensor_agent_result():
+    error = _sensor_agent_authorization_error()
+    if error:
+        message, status = error
+        return jsonify({"status": "error", "message": message}), status
+
+    data = request.get_json(silent=True)
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("command_id"), str)
+        or not re.fullmatch(r"[a-f0-9]{32}", data["command_id"])
+        or not isinstance(data.get("success"), bool)
+        or not isinstance(data.get("sensor_controller"), dict)
+    ):
+        return jsonify({"status": "error", "message": "A valid command result is required."}), 400
+
+    sensor_status = data["sensor_controller"]
+    message = data.get("message", "")
+    if isinstance(message, str) and message:
+        sensor_status["message"] = message[:1000]
+    command = SENSOR_AGENT_RELAY.complete_command(data["command_id"], sensor_status)
+    if command is None:
+        return jsonify({"status": "error", "message": "This command is no longer active."}), 409
+
+    if data["success"] and command["action"] in ("start", "scan") and sensor_status.get("running"):
+        CAPTURE_HISTORY.start_capture(
+            action=command["action"],
+            interface=sensor_status.get("interface"),
+            sensor_id=sensor_status.get("sensor_id"),
+        )
+    elif data["success"] and command["action"] == "stop":
+        CAPTURE_HISTORY.finish_capture()
+
+    return jsonify({"status": "success", "sensor_controller": _current_sensor_controller_status()}), 200
 
 
 @app.route("/api/sensor/dashboard-heartbeat", methods=["POST"])
@@ -276,7 +359,10 @@ def api_sensor_dashboard_heartbeat():
     ):
         return jsonify({"status": "error", "message": "A valid dashboard client ID and boolean closed value are required."}), 400
 
-    SENSOR_CONTROLLER.dashboard_heartbeat(client_id, closed=closed)
+    if _is_loopback_dashboard_request():
+        SENSOR_CONTROLLER.dashboard_heartbeat(client_id, closed=closed)
+    else:
+        SENSOR_AGENT_RELAY.dashboard_heartbeat(client_id, closed=closed)
     return jsonify({"status": "success"}), 200
 
 
@@ -291,6 +377,29 @@ def api_sensor_control():
         return jsonify({"status": "error", "message": "Request must be a JSON object."}), 400
 
     action = data.get("action")
+    if action not in ("start", "scan", "stop"):
+        return jsonify({"status": "error", "message": "Action must be 'start', 'scan', or 'stop'."}), 400
+
+    if not _is_loopback_dashboard_request():
+        try:
+            command = SENSOR_AGENT_RELAY.queue_command(
+                action=action,
+                interface=data.get("interface", os.environ.get("ZEEK_INTERFACE", "eth0")),
+                sensor_id=data.get("sensor_id", os.environ.get("ZEEK_SENSOR_ID", "wsl-zeek")),
+                auto_stop_seconds=120 if action == "scan" else None,
+            )
+        except ValueError as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 400
+        except SensorAgentUnavailable as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 503
+        return jsonify({
+            "status": "success",
+            "queued": True,
+            "message": f"{action.capitalize()} request sent to the laptop sensor agent.",
+            "command_id": command["id"],
+            "sensor_controller": SENSOR_AGENT_RELAY.status(),
+        }), 202
+
     try:
         if action in ("start", "scan"):
             state = SENSOR_CONTROLLER.start(
@@ -299,11 +408,9 @@ def api_sensor_control():
                 sensor_id=data.get("sensor_id", os.environ.get("ZEEK_SENSOR_ID", "wsl-zeek")),
                 auto_stop_seconds=120 if action == "scan" else None,
             )
-        elif action == "stop":
+        else:
             state = SENSOR_CONTROLLER.stop()
             CAPTURE_HISTORY.finish_capture()
-        else:
-            return jsonify({"status": "error", "message": "Action must be 'start' or 'stop'."}), 400
     except ValueError as exc:
         return jsonify({"status": "error", "message": str(exc)}), 400
     except RuntimeError as exc:
@@ -320,7 +427,7 @@ def api_sensor_control():
 
 @app.route("/api/captures", methods=["GET"])
 def api_list_captures():
-    state = SENSOR_CONTROLLER.status()
+    state = _current_sensor_controller_status()
     CAPTURE_HISTORY.sync_sensor_state(bool(state.get("running")))
     return jsonify({"status": "success", "captures": CAPTURE_HISTORY.list_captures()})
 
